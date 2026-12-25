@@ -167,6 +167,19 @@ static void vert_rotate(const uint8_t *src, uint8_t *dst, int dir) {
     }
 }
 
+/* cached rotated glyph: render each (font, codepoint, colors) once into a
+   small pixmap, then reuse it with a single server-side CopyArea */
+#define VERT_GLYPH_CACHE 1024
+typedef struct {
+  font_t *font;
+  uint16_t ch;
+  uint32_t fg, bg;
+  xcb_pixmap_t pm;
+  int w, h;
+} vert_glyph_t;
+static vert_glyph_t vert_glyphs[VERT_GLYPH_CACHE];
+static int vert_glyph_count;
+
 /* render ch into the scratch pixmap, rotate it upright-for-screen and
    locate the ink bounding box in vert_img[1]; returns 1 on ink */
 static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
@@ -226,62 +239,63 @@ static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
   return 1;
 }
 
-/* blit the prepared glyph's ink box (x0,y0,w,h in vert_img[1]) at pixmap
-   position (dx,dy) */
-static void vert_blit(monitor_t *mon, int dx, int dy, int x0, int y0, int w,
-                      int h) {
-  const uint8_t *bg = vert_img[1];
+static vert_glyph_t *vert_get_glyph(monitor_t *mon, font_t *f, uint16_t ch) {
+  for (int i = 0; i < vert_glyph_count; i++) {
+    vert_glyph_t *g = &vert_glyphs[i];
+    if (g->font == f && g->ch == ch && g->fg == fgc.v && g->bg == bgc.v)
+      return g;
+  }
+  if (vert_glyph_count >= VERT_GLYPH_CACHE)
+    return NULL;
 
-  /* clip to the bar pixmap */
-  int sx = 0, sy = 0, rw = w, rh = h;
+  int x0, y0, w, h;
+  if (!vert_prepare(mon, f, ch, &x0, &y0, &w, &h))
+    return NULL;
+
+  vert_glyph_t *g = &vert_glyphs[vert_glyph_count];
+  g->pm = xcb_generate_id(c);
+  xcb_create_pixmap(c, mon->depth, g->pm, mon->window, w, h);
+  size_t rowbytes = (size_t)w * vert_bpp;
+  uint8_t *buf = malloc(rowbytes * h);
+  if (!buf)
+    return NULL;
+  for (int yy = 0; yy < h; yy++)
+    memcpy(buf + (size_t)yy * rowbytes,
+           vert_img[1] + ((size_t)(y0 + yy) * VERT_TMP + x0) * vert_bpp,
+           rowbytes);
+  xcb_put_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, g->pm, gc[GC_DRAW], w, h, 0, 0,
+                0, mon->depth, rowbytes * h, buf);
+  free(buf);
+
+  g->font = f;
+  g->ch = ch;
+  g->fg = fgc.v;
+  g->bg = bgc.v;
+  g->w = w;
+  g->h = h;
+  vert_glyph_count++;
+  return g;
+}
+
+static void vert_blit(monitor_t *mon, vert_glyph_t *g, int dx, int dy) {
+  int sx = 0, sy = 0, rw = g->w, rh = g->h;
   if (dx < 0) {
-    sx -= dx;
+    sx = -dx;
     rw += dx;
     dx = 0;
   }
   if (dy < 0) {
-    sy -= dy;
+    sy = -dy;
     rh += dy;
     dy = 0;
   }
-  if (dx + rw > mon->width) {
+  if (dx + rw > mon->width)
     rw = mon->width - dx;
-  }
-  if (dy + rh > bh) {
+  if (dy + rh > bh)
     rh = bh - dy;
-  }
   if (rw <= 0 || rh <= 0)
     return;
-
-  /* blit scanlines: runs of identical non-background pixels become
-     horizontal rectangles */
-  for (int yy = sy; yy < sy + rh; yy++) {
-    int xx = sx;
-    while (xx < sx + rw) {
-      const uint8_t *px =
-          vert_img[1] + ((size_t)(yy + y0) * VERT_TMP + xx + x0) * vert_bpp;
-      int run = 1;
-      while (xx + run < sx + rw &&
-             !memcmp(px + (size_t)run * vert_bpp, px, vert_bpp))
-        run++;
-      if (memcmp(px, bg, vert_bpp)) {
-        uint32_t pix;
-        if (vert_bpp == 4)
-          pix = 0xff000000u | ((uint32_t)px[2] << 16) | ((uint32_t)px[1] << 8) |
-                px[0];
-        else
-          pix = ((uint32_t)px[2] << 16) | ((uint32_t)px[1] << 8) | px[0];
-        xcb_change_gc(c, gc[GC_DRAW], XCB_GC_FOREGROUND,
-                      (const uint32_t[]){pix});
-        xcb_poly_fill_rectangle(
-            c, mon->pixmap, gc[GC_DRAW], 1,
-            (const xcb_rectangle_t[]){{(int16_t)(dx + xx - sx),
-                                       (int16_t)(dy + yy - sy),
-                                       (uint16_t)run, 1}});
-      }
-      xx += run;
-    }
-  }
+  xcb_copy_area(c, g->pm, mon->pixmap, gc[GC_DRAW], sx, sy, dx, dy, rw, rh);
 }
 
 /* render a horizontal run of text (like eww's stacked lines): glyphs
@@ -327,12 +341,12 @@ static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
   int run_left = (bh - wsum) / 2;
   int cum = 0;
   for (int i = 0; i < n; i++) {
-    int x0, y0, w, h;
-    if (vert_prepare(mon, f, chars[i], &x0, &y0, &w, &h)) {
+    vert_glyph_t *g = vert_get_glyph(mon, f, chars[i]);
+    if (g) {
       int cx = x + cw / 2;
       int screen_x = run_left + cum + advs[i] / 2;
       int cy = (bh - 1) - screen_x;
-      vert_blit(mon, cx - w / 2, cy - h / 2, x0, y0, w, h);
+      vert_blit(mon, g, cx - g->w / 2, cy - g->h / 2);
     }
     cum += advs[i];
   }
@@ -342,11 +356,11 @@ static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
 
 static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
                            uint16_t ch) {
-  int x0, y0, w, h;
-  if (!vert_prepare(mon, f, ch, &x0, &y0, &w, &h))
+  vert_glyph_t *g = vert_get_glyph(mon, f, ch);
+  if (!g)
     return;
   /* center the glyph's ink box inside its cell */
-  vert_blit(mon, x + (cw - w) / 2, bh / 2 - h / 2, x0, y0, w, h);
+  vert_blit(mon, g, x + (cw - g->w) / 2, bh / 2 - g->h / 2);
 }
 
 // char width lookuptable
@@ -1940,7 +1954,8 @@ int main(int argc, char **argv) {
     if (xcb_connection_has_error(c))
       break;
 
-    if (poll(pollin, 2, -1) > 0) {
+    int pr = poll(pollin, 2, -1);
+    if (pr > 0) {
       if (pollin[0].revents & POLLHUP) { // No more data...
         if (permanent)
           pollin[0].fd = -1; // ...null the fd and continue polling :D
@@ -1954,42 +1969,43 @@ int main(int argc, char **argv) {
         parse(input);
         redraw = true;
       }
-      if (pollin[1].revents & POLLIN) { // The event comes from the Xorg server
-        while ((ev = xcb_poll_for_event(c))) {
-          expose_ev = (xcb_expose_event_t *)ev;
+    }
 
-          switch (ev->response_type & 0x7F) {
-          case XCB_EXPOSE:
-            if (expose_ev->count == 0)
-              redraw = true;
-            break;
-          case XCB_BUTTON_PRESS:
-            press_ev = (xcb_button_press_event_t *)ev;
-            {
-              area_t *area = NULL;
-              if (rotate_text == 0) {
-                area = area_get(press_ev->event, press_ev->detail,
-                                press_ev->event_x);
-              } else if (rotate_text == 1) {
-                area = area_get(press_ev->event, press_ev->detail,
-                                press_ev->event_y);
-              } else if (rotate_text == 2) {
-                area = area_get(press_ev->event, press_ev->detail,
-                                monhead->width - press_ev->event_y);
-              }
+    // Always drain X events: synchronous XCB replies during rendering can
+    // read events into XCB's internal queue, leaving poll() with no POLLIN.
+    while ((ev = xcb_poll_for_event(c))) {
+      expose_ev = (xcb_expose_event_t *)ev;
 
-              // Respond to the click
-              if (area) {
-                (void)write(STDOUT_FILENO, area->cmd, strlen(area->cmd));
-                (void)write(STDOUT_FILENO, "\n", 1);
-              }
-            }
-            break;
+      switch (ev->response_type & 0x7F) {
+      case XCB_EXPOSE:
+        if (expose_ev->count == 0)
+          redraw = true;
+        break;
+      case XCB_BUTTON_PRESS:
+        press_ev = (xcb_button_press_event_t *)ev;
+        {
+          area_t *area = NULL;
+          if (rotate_text == 0) {
+            area = area_get(press_ev->event, press_ev->detail,
+                            press_ev->event_x);
+          } else if (rotate_text == 1) {
+            area = area_get(press_ev->event, press_ev->detail,
+                            press_ev->event_y);
+          } else if (rotate_text == 2) {
+            area = area_get(press_ev->event, press_ev->detail,
+                            monhead->width - press_ev->event_y);
           }
 
-          free(ev);
+          // Respond to the click
+          if (area) {
+            (void)write(STDOUT_FILENO, area->cmd, strlen(area->cmd));
+            (void)write(STDOUT_FILENO, "\n", 1);
+          }
         }
+        break;
       }
+
+      free(ev);
     }
 
     if (redraw) { // Copy our temporary pixmap onto the window
