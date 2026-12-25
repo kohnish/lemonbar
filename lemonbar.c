@@ -193,7 +193,7 @@ static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
          (size_t)VERT_TMP * VERT_TMP * vert_bpp);
   free(greply);
 
-  vert_rotate(vert_img[0], vert_img[1], 1);
+  vert_rotate(vert_img[0], vert_img[1], -1);
 
   /* locate the ink bounding box; pixel (0,0) is guaranteed background */
   const uint8_t *bg = vert_img[1];
@@ -552,7 +552,7 @@ int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint16_t ch) {
      that upright glyphs get vertical line spacing; font_t->height is
      normalized to the tallest font, so use the font's own Xft height */
   int cw = (rotate_text && cur_font->xft_ft)
-               ? cur_font->xft_ft->height + 2
+               ? cur_font->xft_ft->height
                : ch_width;
 
   x = shift(mon, x, align, cw);
