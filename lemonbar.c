@@ -175,15 +175,16 @@ typedef struct {
   uint16_t ch;
   uint32_t fg, bg;
   xcb_pixmap_t pm;
-  int w, h;
+  int w, h;       // rotated crop: w along internal x (screen y), h along internal y
+  int off_x, off_y; // ink bbox relative to Xft pen/baseline in upright coordinates
 } vert_glyph_t;
 static vert_glyph_t vert_glyphs[VERT_GLYPH_CACHE];
 static int vert_glyph_count;
 
-/* render ch into the scratch pixmap, rotate it upright-for-screen and
-   locate the ink bounding box in vert_img[1]; returns 1 on ink */
+/* render ch into the scratch pixmap, locate its ink box relative to the
+   pen/baseline, then rotate it and return the crop rectangle in vert_img[1] */
 static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
-                        int *y0, int *w, int *h) {
+                        int *y0, int *w, int *h, int *off_x, int *off_y) {
   if (!vert_tmp) {
     vert_tmp = xcb_generate_id(c);
     xcb_create_pixmap(c, mon->depth, vert_tmp, mon->window, VERT_TMP,
@@ -211,31 +212,37 @@ static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
          (size_t)VERT_TMP * VERT_TMP * vert_bpp);
   free(greply);
 
-  vert_rotate(vert_img[0], vert_img[1], -1);
-
-  /* locate the ink bounding box; pixel (0,0) is guaranteed background */
-  const uint8_t *bg = vert_img[1];
-  int bx0 = VERT_TMP, by0 = VERT_TMP, bx1 = -1, by1 = -1;
+  /* locate the ink bounding box in upright scratch coordinates; pixel
+     (0,0) is guaranteed background */
+  const uint8_t *bg = vert_img[0];
+  int sx0 = VERT_TMP, sy0 = VERT_TMP, sx1 = -1, sy1 = -1;
   for (int yy = 0; yy < VERT_TMP; yy++)
     for (int xx = 0; xx < VERT_TMP; xx++) {
-      const uint8_t *px = vert_img[1] + ((size_t)yy * VERT_TMP + xx) * vert_bpp;
+      const uint8_t *px = vert_img[0] + ((size_t)yy * VERT_TMP + xx) * vert_bpp;
       if (memcmp(px, bg, vert_bpp)) {
-        if (xx < bx0)
-          bx0 = xx;
-        if (xx > bx1)
-          bx1 = xx;
-        if (yy < by0)
-          by0 = yy;
-        if (yy > by1)
-          by1 = yy;
+        if (xx < sx0)
+          sx0 = xx;
+        if (xx > sx1)
+          sx1 = xx;
+        if (yy < sy0)
+          sy0 = yy;
+        if (yy > sy1)
+          sy1 = yy;
       }
     }
-  if (bx1 < 0)
+  if (sx1 < 0)
     return 0;
-  *x0 = bx0;
-  *y0 = by0;
-  *w = bx1 - bx0 + 1;
-  *h = by1 - by0 + 1;
+
+  *off_x = sx0 - VERT_OX;
+  *off_y = sy0 - VERT_OY;
+
+  vert_rotate(vert_img[0], vert_img[1], -1);
+
+  /* rotated ink bounds: rx = sy, ry = VERT_TMP-1-sx */
+  *x0 = sy0;
+  *y0 = VERT_TMP - 1 - sx1;
+  *w = sy1 - sy0 + 1;
+  *h = sx1 - sx0 + 1;
   return 1;
 }
 
@@ -248,8 +255,8 @@ static vert_glyph_t *vert_get_glyph(monitor_t *mon, font_t *f, uint16_t ch) {
   if (vert_glyph_count >= VERT_GLYPH_CACHE)
     return NULL;
 
-  int x0, y0, w, h;
-  if (!vert_prepare(mon, f, ch, &x0, &y0, &w, &h))
+  int x0, y0, w, h, off_x, off_y;
+  if (!vert_prepare(mon, f, ch, &x0, &y0, &w, &h, &off_x, &off_y))
     return NULL;
 
   vert_glyph_t *g = &vert_glyphs[vert_glyph_count];
@@ -273,6 +280,8 @@ static vert_glyph_t *vert_get_glyph(monitor_t *mon, font_t *f, uint16_t ch) {
   g->bg = bgc.v;
   g->w = w;
   g->h = h;
+  g->off_x = off_x;
+  g->off_y = off_y;
   vert_glyph_count++;
   return g;
 }
@@ -296,6 +305,14 @@ static void vert_blit(monitor_t *mon, vert_glyph_t *g, int dx, int dy) {
   if (rw <= 0 || rh <= 0)
     return;
   xcb_copy_area(c, g->pm, mon->pixmap, gc[GC_DRAW], sx, sy, dx, dy, rw, rh);
+}
+
+/* place glyph at an Xft pen (horizontal screen x) and baseline (screen y) */
+static void vert_blit_pen(monitor_t *mon, vert_glyph_t *g, int pen_x,
+                          int baseline_y) {
+  int dx = baseline_y + g->off_y;
+  int dy = (bh - 1) - (pen_x + g->off_x + g->h - 1);
+  vert_blit(mon, g, dx, dy);
 }
 
 /* render a horizontal run of text (like eww's stacked lines): glyphs
@@ -337,17 +354,15 @@ static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
     return 0;
 
   x = shift(mon, x, align, cw);
-  /* screen-x is the pixmap's y axis, reversed: internal y = bh-1-screen-x */
+  /* center the run across the bar width; screen-x is the pixmap's y axis
+     reversed, so place each glyph by its Xft pen and baseline */
   int run_left = (bh - wsum) / 2;
+  int baseline_y = x + (cw + f->xft_ft->ascent - f->xft_ft->descent) / 2;
   int cum = 0;
   for (int i = 0; i < n; i++) {
     vert_glyph_t *g = vert_get_glyph(mon, f, chars[i]);
-    if (g) {
-      int cx = x + cw / 2;
-      int screen_x = run_left + cum + advs[i] / 2;
-      int cy = (bh - 1) - screen_x;
-      vert_blit(mon, g, cx - g->w / 2, cy - g->h / 2);
-    }
+    if (g)
+      vert_blit_pen(mon, g, run_left + cum, baseline_y);
     cum += advs[i];
   }
   draw_lines(mon, x, cw);
@@ -363,10 +378,6 @@ static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
   vert_blit(mon, g, x + (cw - g->w) / 2, bh / 2 - g->h / 2);
 }
 
-// char width lookuptable
-#define MAX_WIDTHS (1 << 16)
-static wchar_t xft_char[MAX_WIDTHS];
-static char xft_width[MAX_WIDTHS];
 
 // rotation part from venam's fork
 xcb_render_fixed_t float_to_fixed(float f) { return f * 0x10000; }
@@ -569,29 +580,17 @@ xcb_void_cookie_t xcb_poly_text_16_simple(xcb_connection_t *c,
   return xcb_ret;
 }
 
-int xft_char_width_slot(uint16_t ch) {
-  int slot = ch % MAX_WIDTHS;
-  while (xft_char[slot] != 0 && xft_char[slot] != ch) {
-    slot = (slot + 1) % MAX_WIDTHS;
-  }
-  return slot;
-}
-
 int xft_char_width(uint16_t ch, font_t *cur_font) {
-  int slot = xft_char_width_slot(ch);
-  if (!xft_char[slot]) {
-    XGlyphInfo gi;
-    FT_UInt glyph = XftCharIndex(dpy, cur_font->xft_ft, (FcChar32)ch);
-    XftFontLoadGlyphs(dpy, cur_font->xft_ft, FcFalse, &glyph, 1);
-    XftGlyphExtents(dpy, cur_font->xft_ft, &glyph, 1, &gi);
-    XftFontUnloadGlyphs(dpy, cur_font->xft_ft, &glyph, 1);
-    xft_char[slot] = ch;
-    xft_width[slot] = gi.xOff;
-    return gi.xOff;
-  } else if (xft_char[slot] == ch)
-    return xft_width[slot];
-  else
+  if (!cur_font->xft_ft)
     return 0;
+  XGlyphInfo gi;
+  FT_UInt glyph = XftCharIndex(dpy, cur_font->xft_ft, (FcChar32)ch);
+  if (!glyph)
+    return 0;
+  XftFontLoadGlyphs(dpy, cur_font->xft_ft, FcFalse, &glyph, 1);
+  XftGlyphExtents(dpy, cur_font->xft_ft, &glyph, 1, &gi);
+  XftFontUnloadGlyphs(dpy, cur_font->xft_ft, &glyph, 1);
+  return gi.xOff;
 }
 
 int shift(monitor_t *mon, int x, int align, int ch_width) {
