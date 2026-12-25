@@ -935,6 +935,9 @@ void add_y_offset(int offset) {
 void set_ewmh_atoms(void) {
   xcb_intern_atom_cookie_t *cookie;
 
+  if (dock)
+    return;
+
   ewmh = calloc(1, sizeof(xcb_ewmh_connection_t));
   if (ewmh == NULL) {
     fprintf(stderr, "could not allocate ewmh resource\n");
@@ -946,7 +949,12 @@ void set_ewmh_atoms(void) {
   // Prepare the strut array
   for (monitor_t *mon = monhead; mon; mon = mon->next) {
     xcb_ewmh_wm_strut_partial_t strut;
-    if (topbar) {
+    memset(&strut, 0, sizeof(strut));
+    if (rotate_text != 0) {
+      strut.left = bh;
+      strut.left_start_y = mon->y;
+      strut.left_end_y = mon->y + mon->width - 1;
+    } else if (topbar) {
       strut.top = bh;
       strut.top_start_x = mon->x;
       strut.top_end_x = mon->x + mon->width - 1;
@@ -962,7 +970,8 @@ void set_ewmh_atoms(void) {
                           (xcb_atom_t[]){ewmh->_NET_WM_STATE_STICKY});
     xcb_ewmh_set_wm_desktop(ewmh, mon->window, -1);
     xcb_ewmh_set_wm_strut_partial(ewmh, mon->window, strut);
-    xcb_ewmh_set_wm_strut(ewmh, mon->window, 0, 0, strut.top, strut.bottom);
+    xcb_ewmh_set_wm_strut(ewmh, mon->window, strut.left, strut.right,
+                          strut.top, strut.bottom);
     xcb_ewmh_set_wm_name(ewmh, mon->window, 3, "bar");
   }
   xcb_ewmh_connection_wipe(ewmh);
