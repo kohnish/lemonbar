@@ -137,7 +137,7 @@ static uint8_t *vert_img[2];
 
 void fill_rect(xcb_drawable_t d, xcb_gcontext_t _gc, int x, int y, int width,
                int height);
-int xft_char_width(uint16_t ch, font_t *cur_font);
+int xft_char_width(uint32_t ch, font_t *cur_font);
 int shift(monitor_t *mon, int x, int align, int w);
 void draw_lines(monitor_t *mon, int x, int w);
 
@@ -172,7 +172,7 @@ static void vert_rotate(const uint8_t *src, uint8_t *dst, int dir) {
 #define VERT_GLYPH_CACHE 1024
 typedef struct {
   font_t *font;
-  uint16_t ch;
+  uint32_t ch;
   uint32_t fg, bg;
   xcb_pixmap_t pm;
   int w, h;       // rotated crop: w along internal x (screen y), h along internal y
@@ -183,7 +183,7 @@ static int vert_glyph_count;
 
 /* render ch into the scratch pixmap, locate its ink box relative to the
    pen/baseline, then rotate it and return the crop rectangle in vert_img[1] */
-static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
+static int vert_prepare(monitor_t *mon, font_t *f, uint32_t ch, int *x0,
                         int *y0, int *w, int *h, int *off_x, int *off_y) {
   if (!vert_tmp) {
     vert_tmp = xcb_generate_id(c);
@@ -198,7 +198,8 @@ static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
   fill_rect(vert_tmp, gc[GC_CLEAR], 0, 0, VERT_TMP, VERT_TMP);
   XftDraw *td = XftDrawCreate(dpy, vert_tmp, visual_ptr, colormap);
   if (td) {
-    XftDrawString16(td, &sel_fg, f->xft_ft, VERT_OX, VERT_OY, &ch, 1);
+    FcChar32 ucs = ch;
+    XftDrawString32(td, &sel_fg, f->xft_ft, VERT_OX, VERT_OY, &ucs, 1);
     XftDrawDestroy(td);
   }
 
@@ -246,7 +247,7 @@ static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
   return 1;
 }
 
-static vert_glyph_t *vert_get_glyph(monitor_t *mon, font_t *f, uint16_t ch) {
+static vert_glyph_t *vert_get_glyph(monitor_t *mon, font_t *f, uint32_t ch) {
   for (int i = 0; i < vert_glyph_count; i++) {
     vert_glyph_t *g = &vert_glyphs[i];
     if (g->font == f && g->ch == ch && g->fg == fgc.v && g->bg == bgc.v)
@@ -321,14 +322,14 @@ static void vert_blit_pen(monitor_t *mon, vert_glyph_t *g, int pen_x,
 static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
                           const char *str, int len) {
   int cw = f->xft_ft->height;
-  uint16_t chars[128];
+  uint32_t chars[128];
   int advs[128];
   int n = 0, wsum = 0;
   const char *p = str, *end = str + len;
 
   while (p < end && n < 128) {
-    uint8_t *utf = (uint8_t *)p;
-    uint16_t ucs;
+    const uint8_t *utf = (const uint8_t *)p;
+    FcChar32 ucs;
     int nb = 1;
     if (utf[0] < 0x80)
       ucs = utf[0];
@@ -339,7 +340,8 @@ static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
       ucs = (utf[0] & 0xf) << 12 | (utf[1] & 0x3f) << 6 | (utf[2] & 0x3f);
       nb = 3;
     } else if ((utf[0] & 0xf8) == 0xf0 && p + 3 < end) {
-      ucs = 0xfffd;
+      ucs = (utf[0] & 0x7) << 18 | (utf[1] & 0x3f) << 12 |
+            (utf[2] & 0x3f) << 6 | (utf[3] & 0x3f);
       nb = 4;
     } else {
       ucs = 0xfffd;
@@ -370,7 +372,7 @@ static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
 }
 
 static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
-                           uint16_t ch) {
+                           uint32_t ch) {
   vert_glyph_t *g = vert_get_glyph(mon, f, ch);
   if (!g)
     return;
@@ -580,7 +582,7 @@ xcb_void_cookie_t xcb_poly_text_16_simple(xcb_connection_t *c,
   return xcb_ret;
 }
 
-int xft_char_width(uint16_t ch, font_t *cur_font) {
+int xft_char_width(uint32_t ch, font_t *cur_font) {
   if (!cur_font->xft_ft)
     return 0;
   XGlyphInfo gi;
@@ -626,7 +628,7 @@ void draw_shift(monitor_t *mon, int x, int align, int w) {
   draw_lines(mon, x, w);
 }
 
-int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint16_t ch) {
+int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint32_t ch) {
   int ch_width;
 
   if (cur_font->xft_ft) {
@@ -653,14 +655,16 @@ int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint16_t ch) {
     if (rotate_text) {
       vert_draw_char(mon, cur_font, x, cw, ch);
     } else {
-      XftDrawString16(xft_draw, &sel_fg, cur_font->xft_ft, x, y, &ch, 1);
+      FcChar32 ucs = ch;
+      XftDrawString32(xft_draw, &sel_fg, cur_font->xft_ft, x, y, &ucs, 1);
     }
-  } else {
+  } else if (ch <= 0xffff) {
     /* xcb accepts string in UCS-2 BE, so swap */
-    ch = (ch >> 8) | (ch << 8);
+    uint16_t ch16 = (uint16_t)ch;
+    ch16 = (ch16 >> 8) | (ch16 << 8);
 
     // The coordinates here are those of the baseline
-    xcb_poly_text_16_simple(c, mon->pixmap, gc[GC_DRAW], x, y, 1, &ch);
+    xcb_poly_text_16_simple(c, mon->pixmap, gc[GC_DRAW], x, y, 1, &ch16);
   }
 
   draw_lines(mon, x, cw);
@@ -869,7 +873,7 @@ bool area_add(char *str, const char *optend, char **end, monitor_t *mon,
   return true;
 }
 
-bool font_has_glyph(font_t *font, const uint16_t c) {
+bool font_has_glyph(font_t *font, const uint32_t c) {
   if (font->xft_ft) {
     if (XftCharExists(dpy, font->xft_ft, (FcChar32)c)) {
       return true;
@@ -878,7 +882,7 @@ bool font_has_glyph(font_t *font, const uint16_t c) {
     }
   }
 
-  if (c < font->char_min || c > font->char_max)
+  if (c > 0xffff || c < font->char_min || c > font->char_max)
     return false;
 
   if (font->width_lut &&
@@ -888,7 +892,7 @@ bool font_has_glyph(font_t *font, const uint16_t c) {
   return true;
 }
 
-font_t *select_drawable_font(const uint16_t c) {
+font_t *select_drawable_font(const uint32_t c) {
   // If the user has specified a font to use, try that first.
   if (font_index != -1 && font_has_glyph(font_list[font_index - 1], c)) {
     offset_y_index = font_index - 1;
@@ -1072,9 +1076,9 @@ void parse(char *text) {
       }
       // Eat the trailing }
       p++;
-    } else { // utf-8 -> ucs-2
+    } else { // utf-8 -> ucs-4
       uint8_t *utf = (uint8_t *)p;
-      uint16_t ucs;
+      uint32_t ucs;
 
       // ASCII
       if (utf[0] < 0x80) {
@@ -1093,7 +1097,8 @@ void parse(char *text) {
       }
       // Four byte utf8 sequence
       else if ((utf[0] & 0xf8) == 0xf0) {
-        ucs = 0xfffd;
+        ucs = (utf[0] & 0x7) << 18 | (utf[1] & 0x3f) << 12 |
+              (utf[2] & 0x3f) << 6 | (utf[3] & 0x3f);
         p += 4;
       }
       // Five byte utf8 sequence
