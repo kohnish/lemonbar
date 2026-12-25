@@ -89,7 +89,7 @@ enum { ALIGN_L = 0, ALIGN_C, ALIGN_R };
 
 enum { GC_DRAW = 0, GC_CLEAR, GC_ATTR, GC_MAX };
 
-#define MAX_FONT_COUNT 5
+#define MAX_FONT_COUNT 8
 
 static Display *dpy;
 static xcb_connection_t *c;
@@ -137,6 +137,9 @@ static uint8_t *vert_img[2];
 
 void fill_rect(xcb_drawable_t d, xcb_gcontext_t _gc, int x, int y, int width,
                int height);
+int xft_char_width(uint16_t ch, font_t *cur_font);
+int shift(monitor_t *mon, int x, int align, int w);
+void draw_lines(monitor_t *mon, int x, int w);
 
 static int pixmap_bpp(xcb_connection_t *conn, uint8_t depth) {
   xcb_format_t *fmt;
@@ -164,8 +167,10 @@ static void vert_rotate(const uint8_t *src, uint8_t *dst, int dir) {
     }
 }
 
-static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
-                           uint16_t ch) {
+/* render ch into the scratch pixmap, rotate it upright-for-screen and
+   locate the ink bounding box in vert_img[1]; returns 1 on ink */
+static int vert_prepare(monitor_t *mon, font_t *f, uint16_t ch, int *x0,
+                        int *y0, int *w, int *h) {
   if (!vert_tmp) {
     vert_tmp = xcb_generate_id(c);
     xcb_create_pixmap(c, mon->depth, vert_tmp, mon->window, VERT_TMP,
@@ -188,7 +193,7 @@ static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
                     VERT_TMP, ~0u);
   xcb_get_image_reply_t *greply = xcb_get_image_reply(c, gcookie, NULL);
   if (!greply)
-    return;
+    return 0;
   memcpy(vert_img[0], xcb_get_image_data(greply),
          (size_t)VERT_TMP * VERT_TMP * vert_bpp);
   free(greply);
@@ -197,28 +202,35 @@ static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
 
   /* locate the ink bounding box; pixel (0,0) is guaranteed background */
   const uint8_t *bg = vert_img[1];
-  int x0 = VERT_TMP, y0 = VERT_TMP, x1 = -1, y1 = -1;
+  int bx0 = VERT_TMP, by0 = VERT_TMP, bx1 = -1, by1 = -1;
   for (int yy = 0; yy < VERT_TMP; yy++)
     for (int xx = 0; xx < VERT_TMP; xx++) {
       const uint8_t *px = vert_img[1] + ((size_t)yy * VERT_TMP + xx) * vert_bpp;
       if (memcmp(px, bg, vert_bpp)) {
-        if (xx < x0)
-          x0 = xx;
-        if (xx > x1)
-          x1 = xx;
-        if (yy < y0)
-          y0 = yy;
-        if (yy > y1)
-          y1 = yy;
+        if (xx < bx0)
+          bx0 = xx;
+        if (xx > bx1)
+          bx1 = xx;
+        if (yy < by0)
+          by0 = yy;
+        if (yy > by1)
+          by1 = yy;
       }
     }
-  if (x1 < 0)
-    return;
+  if (bx1 < 0)
+    return 0;
+  *x0 = bx0;
+  *y0 = by0;
+  *w = bx1 - bx0 + 1;
+  *h = by1 - by0 + 1;
+  return 1;
+}
 
-  int w = x1 - x0 + 1, h = y1 - y0 + 1;
-  /* center the glyph's ink box inside its cell */
-  int dx = x + (cw - w) / 2;
-  int dy = bh / 2 - h / 2;
+/* blit the prepared glyph's ink box (x0,y0,w,h in vert_img[1]) at pixmap
+   position (dx,dy) */
+static void vert_blit(monitor_t *mon, int dx, int dy, int x0, int y0, int w,
+                      int h) {
+  const uint8_t *bg = vert_img[1];
 
   /* clip to the bar pixmap */
   int sx = 0, sy = 0, rw = w, rh = h;
@@ -270,6 +282,71 @@ static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
       xx += run;
     }
   }
+}
+
+/* render a horizontal run of text (like eww's stacked lines): glyphs
+   advance along the pixmap's short axis so they appear side by side
+   on screen.  Advances one vertical cell. */
+static int vert_draw_hstr(monitor_t *mon, font_t *f, int x, int align,
+                          const char *str, int len) {
+  int cw = f->xft_ft->height;
+  uint16_t chars[128];
+  int advs[128];
+  int n = 0, wsum = 0;
+  const char *p = str, *end = str + len;
+
+  while (p < end && n < 128) {
+    uint8_t *utf = (uint8_t *)p;
+    uint16_t ucs;
+    int nb = 1;
+    if (utf[0] < 0x80)
+      ucs = utf[0];
+    else if ((utf[0] & 0xe0) == 0xc0 && p + 1 < end) {
+      ucs = (utf[0] & 0x1f) << 6 | (utf[1] & 0x3f);
+      nb = 2;
+    } else if ((utf[0] & 0xf0) == 0xe0 && p + 2 < end) {
+      ucs = (utf[0] & 0xf) << 12 | (utf[1] & 0x3f) << 6 | (utf[2] & 0x3f);
+      nb = 3;
+    } else if ((utf[0] & 0xf8) == 0xf0 && p + 3 < end) {
+      ucs = 0xfffd;
+      nb = 4;
+    } else {
+      ucs = 0xfffd;
+    }
+    p += nb;
+    chars[n] = ucs;
+    advs[n] = xft_char_width(ucs, f);
+    wsum += advs[n];
+    n++;
+  }
+  if (!n)
+    return 0;
+
+  x = shift(mon, x, align, cw);
+  /* screen-x is the pixmap's y axis, reversed: internal y = bh-1-screen-x */
+  int run_left = (bh - wsum) / 2;
+  int cum = 0;
+  for (int i = 0; i < n; i++) {
+    int x0, y0, w, h;
+    if (vert_prepare(mon, f, chars[i], &x0, &y0, &w, &h)) {
+      int cx = x + cw / 2;
+      int screen_x = run_left + cum + advs[i] / 2;
+      int cy = (bh - 1) - screen_x;
+      vert_blit(mon, cx - w / 2, cy - h / 2, x0, y0, w, h);
+    }
+    cum += advs[i];
+  }
+  draw_lines(mon, x, cw);
+  return cw;
+}
+
+static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
+                           uint16_t ch) {
+  int x0, y0, w, h;
+  if (!vert_prepare(mon, f, ch, &x0, &y0, &w, &h))
+    return;
+  /* center the glyph's ink box inside its cell */
+  vert_blit(mon, x + (cw - w) / 2, bh / 2 - h / 2, x0, y0, w, h);
 }
 
 // char width lookuptable
@@ -938,6 +1015,22 @@ void parse(char *text) {
 
           pos_x += w;
           area_shift(cur_mon->window, align, w);
+          break;
+
+        case 'h':
+          /* %{h...}: horizontal run in vertical mode - glyphs advance
+             along the bar's short axis so text reads left-to-right */
+          if (rotate_text && p < block_end) {
+            cur_font = font_index > 0 ? font_list[font_index - 1]
+                                      : select_drawable_font((uint8_t)*p);
+            if (cur_font && cur_font->xft_ft) {
+              w = vert_draw_hstr(cur_mon, cur_font, pos_x, align, p,
+                                 block_end - p);
+              pos_x += w;
+              area_shift(cur_mon->window, align, w);
+            }
+          }
+          p = block_end;
           break;
 
         case 'T':
