@@ -124,6 +124,154 @@ static area_stack_t area_stack;
 static XftColor sel_fg;
 static XftDraw *xft_draw;
 
+/* Vertical upright text: when the pixmap is rotated for a vertical bar,
+   glyphs would end up sideways.  Instead each glyph is rendered into a
+   scratch pixmap, rotated back in software, and blitted into the bar
+   pixmap so it appears upright (like stacked horizontal lines). */
+#define VERT_TMP 192
+#define VERT_OX 48
+#define VERT_OY 168
+static xcb_pixmap_t vert_tmp;
+static int vert_bpp;
+static uint8_t *vert_img[2];
+
+void fill_rect(xcb_drawable_t d, xcb_gcontext_t _gc, int x, int y, int width,
+               int height);
+
+static int pixmap_bpp(xcb_connection_t *conn, uint8_t depth) {
+  xcb_format_t *fmt;
+  xcb_format_iterator_t it =
+      xcb_setup_pixmap_formats_iterator(xcb_get_setup(conn));
+  int bpp = (depth + 7) / 8;
+  for (; it.rem; xcb_format_next(&it)) {
+    fmt = it.data;
+    if (fmt->depth == depth) {
+      bpp = fmt->bits_per_pixel / 8;
+      break;
+    }
+  }
+  return bpp;
+}
+
+/* rotate a VERT_TMP x VERT_TMP bitmap; dir > 0 = clockwise on screen */
+static void vert_rotate(const uint8_t *src, uint8_t *dst, int dir) {
+  for (int y = 0; y < VERT_TMP; y++)
+    for (int x = 0; x < VERT_TMP; x++) {
+      int nx = dir > 0 ? VERT_TMP - 1 - y : y;
+      int ny = dir > 0 ? x : VERT_TMP - 1 - x;
+      memcpy(dst + ((size_t)ny * VERT_TMP + nx) * vert_bpp,
+             src + ((size_t)y * VERT_TMP + x) * vert_bpp, vert_bpp);
+    }
+}
+
+static void vert_draw_char(monitor_t *mon, font_t *f, int x, int cw,
+                           uint16_t ch) {
+  if (!vert_tmp) {
+    vert_tmp = xcb_generate_id(c);
+    xcb_create_pixmap(c, mon->depth, vert_tmp, mon->window, VERT_TMP,
+                      VERT_TMP);
+    vert_bpp = pixmap_bpp(c, mon->depth);
+    vert_img[0] = malloc((size_t)VERT_TMP * VERT_TMP * vert_bpp);
+    vert_img[1] = malloc((size_t)VERT_TMP * VERT_TMP * vert_bpp);
+  }
+
+  /* paint with the bar background so antialiased edges blend correctly */
+  fill_rect(vert_tmp, gc[GC_CLEAR], 0, 0, VERT_TMP, VERT_TMP);
+  XftDraw *td = XftDrawCreate(dpy, vert_tmp, visual_ptr, colormap);
+  if (td) {
+    XftDrawString16(td, &sel_fg, f->xft_ft, VERT_OX, VERT_OY, &ch, 1);
+    XftDrawDestroy(td);
+  }
+
+  xcb_get_image_cookie_t gcookie =
+      xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, vert_tmp, 0, 0, VERT_TMP,
+                    VERT_TMP, ~0u);
+  xcb_get_image_reply_t *greply = xcb_get_image_reply(c, gcookie, NULL);
+  if (!greply)
+    return;
+  memcpy(vert_img[0], xcb_get_image_data(greply),
+         (size_t)VERT_TMP * VERT_TMP * vert_bpp);
+  free(greply);
+
+  vert_rotate(vert_img[0], vert_img[1], 1);
+
+  /* locate the ink bounding box; pixel (0,0) is guaranteed background */
+  const uint8_t *bg = vert_img[1];
+  int x0 = VERT_TMP, y0 = VERT_TMP, x1 = -1, y1 = -1;
+  for (int yy = 0; yy < VERT_TMP; yy++)
+    for (int xx = 0; xx < VERT_TMP; xx++) {
+      const uint8_t *px = vert_img[1] + ((size_t)yy * VERT_TMP + xx) * vert_bpp;
+      if (memcmp(px, bg, vert_bpp)) {
+        if (xx < x0)
+          x0 = xx;
+        if (xx > x1)
+          x1 = xx;
+        if (yy < y0)
+          y0 = yy;
+        if (yy > y1)
+          y1 = yy;
+      }
+    }
+  if (x1 < 0)
+    return;
+
+  int w = x1 - x0 + 1, h = y1 - y0 + 1;
+  /* center the glyph's ink box inside its cell */
+  int dx = x + (cw - w) / 2;
+  int dy = bh / 2 - h / 2;
+
+  /* clip to the bar pixmap */
+  int sx = 0, sy = 0, rw = w, rh = h;
+  if (dx < 0) {
+    sx -= dx;
+    rw += dx;
+    dx = 0;
+  }
+  if (dy < 0) {
+    sy -= dy;
+    rh += dy;
+    dy = 0;
+  }
+  if (dx + rw > mon->width) {
+    rw = mon->width - dx;
+  }
+  if (dy + rh > bh) {
+    rh = bh - dy;
+  }
+  if (rw <= 0 || rh <= 0)
+    return;
+
+  /* blit scanlines: runs of identical non-background pixels become
+     horizontal rectangles */
+  for (int yy = sy; yy < sy + rh; yy++) {
+    int xx = sx;
+    while (xx < sx + rw) {
+      const uint8_t *px =
+          vert_img[1] + ((size_t)(yy + y0) * VERT_TMP + xx + x0) * vert_bpp;
+      int run = 1;
+      while (xx + run < sx + rw &&
+             !memcmp(px + (size_t)run * vert_bpp, px, vert_bpp))
+        run++;
+      if (memcmp(px, bg, vert_bpp)) {
+        uint32_t pix;
+        if (vert_bpp == 4)
+          pix = 0xff000000u | ((uint32_t)px[2] << 16) | ((uint32_t)px[1] << 8) |
+                px[0];
+        else
+          pix = ((uint32_t)px[2] << 16) | ((uint32_t)px[1] << 8) | px[0];
+        xcb_change_gc(c, gc[GC_DRAW], XCB_GC_FOREGROUND,
+                      (const uint32_t[]){pix});
+        xcb_poly_fill_rectangle(
+            c, mon->pixmap, gc[GC_DRAW], 1,
+            (const xcb_rectangle_t[]){{(int16_t)(dx + xx - sx),
+                                       (int16_t)(dy + yy - sy),
+                                       (uint16_t)run, 1}});
+      }
+      xx += run;
+    }
+  }
+}
+
 // char width lookuptable
 #define MAX_WIDTHS (1 << 16)
 static wchar_t xft_char[MAX_WIDTHS];
@@ -400,12 +548,23 @@ int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint16_t ch) {
             : cur_font->width;
   }
 
-  x = shift(mon, x, align, ch_width);
+  /* in vertical mode each glyph occupies a cell as tall as the font so
+     that upright glyphs get vertical line spacing; font_t->height is
+     normalized to the tallest font, so use the font's own Xft height */
+  int cw = (rotate_text && cur_font->xft_ft)
+               ? cur_font->xft_ft->height + 2
+               : ch_width;
+
+  x = shift(mon, x, align, cw);
 
   int y = bh / 2 + cur_font->height / 2 - cur_font->descent +
           offsets_y[offset_y_index];
   if (cur_font->xft_ft) {
-    XftDrawString16(xft_draw, &sel_fg, cur_font->xft_ft, x, y, &ch, 1);
+    if (rotate_text) {
+      vert_draw_char(mon, cur_font, x, cw, ch);
+    } else {
+      XftDrawString16(xft_draw, &sel_fg, cur_font->xft_ft, x, y, &ch, 1);
+    }
   } else {
     /* xcb accepts string in UCS-2 BE, so swap */
     ch = (ch >> 8) | (ch << 8);
@@ -414,9 +573,9 @@ int draw_char(monitor_t *mon, font_t *cur_font, int x, int align, uint16_t ch) {
     xcb_poly_text_16_simple(c, mon->pixmap, gc[GC_DRAW], x, y, 1, &ch);
   }
 
-  draw_lines(mon, x, ch_width);
+  draw_lines(mon, x, cw);
 
-  return ch_width;
+  return cw;
 }
 
 rgba_t parse_color(const char *str, char **end, const rgba_t def) {
