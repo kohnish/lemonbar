@@ -121,6 +121,13 @@ static rgba_t fgc, bgc, ugc;
 static rgba_t dfgc, dbgc, dugc;
 static area_stack_t area_stack;
 
+static xcb_atom_t atom_net_client_list = XCB_NONE;
+static xcb_atom_t atom_net_current_desktop = XCB_NONE;
+static xcb_atom_t atom_net_wm_desktop = XCB_NONE;
+static xcb_atom_t atom_net_wm_state = XCB_NONE;
+static xcb_atom_t atom_net_wm_state_fullscreen = XCB_NONE;
+static bool fullscreen_active = false;
+
 static XftColor sel_fg;
 static XftDraw *xft_draw;
 
@@ -1620,6 +1627,137 @@ void xconn(void) {
   xcb_create_colormap(c, XCB_COLORMAP_ALLOC_NONE, colormap, scr->root, visual);
 }
 
+static xcb_get_property_reply_t *lb_get_property(xcb_window_t win,
+                                                 xcb_atom_t property,
+                                                 xcb_atom_t type) {
+  return xcb_get_property_reply(
+      c, xcb_get_property(c, 0, win, property, type, 0, 1024), NULL);
+}
+
+static void lb_intern_atom(const char *name, xcb_atom_t *atom) {
+  xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(
+      c, xcb_intern_atom(c, 0, strlen(name), name), NULL);
+  if (rep) {
+    *atom = rep->atom;
+    free(rep);
+  }
+}
+
+static bool bar_owns_window(xcb_window_t win) {
+  for (monitor_t *mon = monhead; mon; mon = mon->next) {
+    if (mon->window == win)
+      return true;
+  }
+  return false;
+}
+
+// Lower the bar windows while a fullscreen window is visible on the current
+// desktop and raise them again afterwards.  Needed because an override-
+// redirect bar (-d) is unmanaged: the WM never restacks it when a window
+// goes fullscreen, so it would otherwise stay on top.
+void fullscreen_update(void) {
+  if (atom_net_client_list == XCB_NONE)
+    return;
+
+  bool active = false;
+  int32_t cur_desktop = -1;
+
+  if (atom_net_current_desktop != XCB_NONE) {
+    xcb_get_property_reply_t *rep =
+        lb_get_property(scr->root, atom_net_current_desktop, XCB_ATOM_CARDINAL);
+    if (rep) {
+      if (rep->format == 32 && rep->value_len >= 1)
+        cur_desktop =
+            (int32_t) * (const uint32_t *)xcb_get_property_value(rep);
+      free(rep);
+    }
+  }
+
+  xcb_get_property_reply_t *rep =
+      lb_get_property(scr->root, atom_net_client_list, XCB_ATOM_WINDOW);
+  if (rep) {
+    if (rep->format == 32) {
+      const xcb_window_t *clients = xcb_get_property_value(rep);
+      for (uint32_t i = 0; i < rep->value_len; i++) {
+        const xcb_window_t win = clients[i];
+
+        // Watch this window for state changes (unless it is our own bar,
+        // where that would replace the event mask we need).
+        if (!bar_owns_window(win)) {
+          xcb_void_cookie_t cookie = xcb_change_window_attributes_checked(
+              c, win, XCB_CW_EVENT_MASK,
+              (const uint32_t[]){XCB_EVENT_MASK_PROPERTY_CHANGE});
+          free(xcb_request_check(c, cookie)); // window may have vanished
+        }
+
+        xcb_get_property_reply_t *srep =
+            lb_get_property(win, atom_net_wm_state, XCB_ATOM_ATOM);
+        if (!srep)
+          continue;
+        bool fs = false;
+        if (srep->format == 32) {
+          const xcb_atom_t *states = xcb_get_property_value(srep);
+          for (uint32_t j = 0; j < srep->value_len; j++) {
+            if (states[j] == atom_net_wm_state_fullscreen) {
+              fs = true;
+              break;
+            }
+          }
+        }
+        free(srep);
+        if (!fs)
+          continue;
+
+        // Ignore fullscreen windows on other desktops (sticky ones count).
+        if (cur_desktop >= 0 && atom_net_wm_desktop != XCB_NONE) {
+          xcb_get_property_reply_t *drep =
+              lb_get_property(win, atom_net_wm_desktop, XCB_ATOM_CARDINAL);
+          if (drep) {
+            if (drep->format == 32 && drep->value_len >= 1) {
+              const uint32_t d =
+                  *(const uint32_t *)xcb_get_property_value(drep);
+              if (d != (uint32_t)cur_desktop && d != 0xFFFFFFFF)
+                fs = false;
+            }
+            free(drep);
+          }
+        }
+        if (fs)
+          active = true;
+      }
+    }
+    free(rep);
+  }
+
+  if (active != fullscreen_active) {
+    fullscreen_active = active;
+    const uint32_t mode =
+        active ? XCB_STACK_MODE_BELOW : XCB_STACK_MODE_ABOVE;
+    for (monitor_t *mon = monhead; mon; mon = mon->next)
+      xcb_configure_window(c, mon->window, XCB_CONFIG_WINDOW_STACK_MODE,
+                           &mode);
+  }
+}
+
+void fullscreen_init(void) {
+  lb_intern_atom("_NET_CLIENT_LIST", &atom_net_client_list);
+  lb_intern_atom("_NET_CURRENT_DESKTOP", &atom_net_current_desktop);
+  lb_intern_atom("_NET_WM_DESKTOP", &atom_net_wm_desktop);
+  lb_intern_atom("_NET_WM_STATE", &atom_net_wm_state);
+  lb_intern_atom("_NET_WM_STATE_FULLSCREEN", &atom_net_wm_state_fullscreen);
+
+  if (atom_net_client_list == XCB_NONE || atom_net_wm_state == XCB_NONE ||
+      atom_net_wm_state_fullscreen == XCB_NONE)
+    return;
+
+  // Watch for client list and current desktop changes
+  xcb_change_window_attributes(
+      c, scr->root, XCB_CW_EVENT_MASK,
+      (const uint32_t[]){XCB_EVENT_MASK_PROPERTY_CHANGE});
+
+  fullscreen_update();
+}
+
 void init(char *wm_name, char *wm_instance) {
   // Try to load a default font
   if (!font_count)
@@ -1751,6 +1889,8 @@ void init(char *wm_name, char *wm_instance) {
   if (!XftColorAllocName(dpy, visual_ptr, colormap, color, &sel_fg)) {
     fprintf(stderr, "Couldn't allocate xft font color '%s'\n", color);
   }
+
+  fullscreen_init();
   xcb_flush(c);
 }
 
@@ -1985,6 +2125,18 @@ int main(int argc, char **argv) {
         if (expose_ev->count == 0)
           redraw = true;
         break;
+      case XCB_PROPERTY_NOTIFY: {
+        xcb_property_notify_event_t *prop_ev =
+            (xcb_property_notify_event_t *)ev;
+        if (prop_ev->window == scr->root) {
+          if (prop_ev->atom == atom_net_client_list ||
+              prop_ev->atom == atom_net_current_desktop)
+            fullscreen_update();
+        } else if (prop_ev->atom == atom_net_wm_state) {
+          fullscreen_update();
+        }
+        break;
+      }
       case XCB_BUTTON_PRESS:
         press_ev = (xcb_button_press_event_t *)ev;
         {
